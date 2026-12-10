@@ -27,27 +27,11 @@ jobs:
           $archive = 'LarpCity-RTX4090-Profiling-V1.zip'
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'EC10DE1250CD17AE9F167131F878B8E2C929A2C80D54E04329DB61328043A263') { throw 'Unexpected source SHA256' }
           Expand-Archive -LiteralPath $archive -DestinationPath source
-      - name: Apply upstream patches in sequence
+      - name: Apply exact-context RC3 backport
         shell: pwsh
-        working-directory: source/LarpCity-Profiling-V1
         run: |
-          git init
+          python experiments/insertq/apply_rc3.py source/LarpCity-Profiling-V1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($n in @(5559,5616)) {
-            $p = Join-Path $env:GITHUB_WORKSPACE "experiments/insertq/upstream-$n.patch"
-            # Documentation differs across release branches; retain full patches for attribution.
-            git apply --check --exclude=docs/environment-variables.md $p
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git apply --exclude=docs/environment-variables.md $p
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          # Make this experimental port opt-in, unlike upstream's default.
-          $f = 'crates/larp-loader/src/console_insn/insertq_thunk.rs'
-          $s = [IO.File]::ReadAllText((Resolve-Path $f))
-          $old = 'let on = std::env::var_os(SWITCH).is_none() || larp_core::switch::on(SWITCH);'
-          if ([regex]::Matches($s,[regex]::Escape($old)).Count -ne 1) { throw 'Unexpected switch implementation' }
-          $s = $s.Replace($old,'let on = larp_core::switch::on(SWITCH);').Replace('Reads [`SWITCH`] once: on unless it says off.','Reads [`SWITCH`] once: off unless explicitly enabled.')
-          [IO.File]::WriteAllText((Resolve-Path $f),$s)
       - name: Install pinned Rust toolchain
         shell: pwsh
         run: |
