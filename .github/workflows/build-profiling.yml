@@ -1,0 +1,63 @@
+name: LarpCity - Profiling V1 Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-profiling.yml'
+      - 'LarpCity-RTX4090-Profiling-V1.zip'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      LARP_COMMIT: d0b5a76e3d39-profiling-v1
+      LARP_BUILD: profiling-v1
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and extract source archive
+        shell: pwsh
+        run: |
+          $archive = 'LarpCity-RTX4090-Profiling-V1.zip'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'EC10DE1250CD17AE9F167131F878B8E2C929A2C80D54E04329DB61328043A263') {
+            throw 'Unexpected source archive SHA256'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath source
+          if (!(Test-Path 'source/LarpCity-Profiling-V1/Cargo.lock')) { throw 'Cargo.lock missing' }
+      - name: Prepare Rust MSVC
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run stable-x86_64-pc-windows-msvc rustc -Vv
+      - name: Compile profiling executable and shaders
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          rustup run stable-x86_64-pc-windows-msvc cargo build --locked --profile tracy -p larp --features tracy
+      - name: Prepare artifact
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/tracy/larp.exe'
+          if (!(Test-Path $exe)) { throw 'Executable missing' }
+          if (!(Test-Path 'target/shader-replace')) { throw 'Compiled shaders missing' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item $exe dist/larp.exe
+          Copy-Item target/shader-replace dist/shader-replace -Recurse
+          (Get-FileHash dist/larp.exe -Algorithm SHA256).Hash | Set-Content dist/larp.exe.sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LarpCity-RTX4090-Profiling-V1-Windows
+          path: source/LarpCity-Profiling-V1/dist/
+          if-no-files-found: error
+          retention-days: 7
