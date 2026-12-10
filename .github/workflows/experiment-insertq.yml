@@ -1,0 +1,84 @@
+name: Experiment - INSERTQ Windows
+on:
+  push:
+    branches: ['experiment/insertq-ci']
+    paths:
+      - '.github/workflows/experiment-insertq.yml'
+      - 'experiments/insertq/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      LARP_COMMIT: d0b5a76e3d39-insertq-5559-5616
+      LARP_BUILD: experiment-insertq
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and extract source
+        shell: pwsh
+        run: |
+          $archive = 'LarpCity-RTX4090-Profiling-V1.zip'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'EC10DE1250CD17AE9F167131F878B8E2C929A2C80D54E04329DB61328043A263') { throw 'Unexpected source SHA256' }
+          Expand-Archive -LiteralPath $archive -DestinationPath source
+      - name: Apply upstream patches in sequence
+        shell: pwsh
+        working-directory: source/LarpCity-Profiling-V1
+        run: |
+          git init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($n in @(5559,5616)) {
+            $p = Join-Path $env:GITHUB_WORKSPACE "experiments/insertq/upstream-$n.patch"
+            # Documentation differs across release branches; retain full patches for attribution.
+            git apply --check --exclude=docs/environment-variables.md $p
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git apply --exclude=docs/environment-variables.md $p
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          # Make this experimental port opt-in, unlike upstream's default.
+          $f = 'crates/larp-loader/src/console_insn/insertq_thunk.rs'
+          $s = [IO.File]::ReadAllText((Resolve-Path $f))
+          $old = 'let on = std::env::var_os(SWITCH).is_none() || larp_core::switch::on(SWITCH);'
+          if ([regex]::Matches($s,[regex]::Escape($old)).Count -ne 1) { throw 'Unexpected switch implementation' }
+          $s = $s.Replace($old,'let on = larp_core::switch::on(SWITCH);').Replace('Reads [`SWITCH`] once: on unless it says off.','Reads [`SWITCH`] once: off unless explicitly enabled.')
+          [IO.File]::WriteAllText((Resolve-Path $f),$s)
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run 1.98.1-x86_64-pc-windows-msvc rustc -Vv
+      - name: Test loader console instructions
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          rustup run 1.98.1-x86_64-pc-windows-msvc cargo test --locked -p larp-loader --lib console_insn
+      - name: Compile experimental diagnostics executable
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          rustup run 1.98.1-x86_64-pc-windows-msvc cargo build --locked --profile diag -p larp --features diagnostics
+      - name: Prepare isolated artifact
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/diag/larp.exe'
+          if (!(Test-Path $exe)) { throw 'Executable missing' }
+          if (!(Test-Path 'target/shader-replace')) { throw 'Compiled shaders missing' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item $exe dist/larp.exe
+          Copy-Item target/shader-replace dist/shader-replace -Recurse
+          (Get-FileHash dist/larp.exe -Algorithm SHA256).Hash | Set-Content dist/larp.exe.sha256.txt
+          @('Experimental INSERTQ port, off by default.','LARP_PATCH_INSERTQ=0: control.','LARP_PATCH_INSERTQ=1: experiment.','Upstream: https://github.com/larpcity/larp/pull/5559','Safety fix: https://github.com/larpcity/larp/pull/5616','Source and patches: https://github.com/savinienleunis/LarpCity-RTX4090/tree/experiment/insertq-ci','Do not overwrite your reference installation.') | Set-Content dist/EXPERIMENT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LarpCity-Experiment-INSERTQ-Diagnostics
+          path: source/LarpCity-Profiling-V1/dist/
+          if-no-files-found: error
+          retention-days: 7
