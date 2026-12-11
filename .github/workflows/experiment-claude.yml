@@ -53,13 +53,27 @@ jobs:
           Expand-Archive -LiteralPath $archive -DestinationPath source
       - name: Apply patches in order
         shell: pwsh
-        working-directory: source/LarpCity-Profiling-V1
         run: |
-          $patches = Get-ChildItem ../../experiments/claude/patches/*.patch | Sort-Object Name
+          # From the repository's root, with --directory: run inside a subfolder of a
+          # repository, git apply silently skips every path outside that subfolder.
+          $patches = Get-ChildItem experiments/claude/patches/*.patch | Sort-Object Name
           foreach ($p in $patches) {
             Write-Host "git apply $($p.Name)"
-            git apply --whitespace=nowarn $p.FullName
+            git apply --verbose --whitespace=nowarn --directory=source/LarpCity-Profiling-V1 $p.FullName
             if ($LASTEXITCODE -ne 0) { throw "patch failed: $($p.Name)" }
+          }
+          # Each patch's mark must be in the tree, or the build would be the unpatched one.
+          $marks = @(
+            @('crates/larp-hle/src/modules/placement.rs', 'LARP_BACKGROUND_CORES'),
+            @('crates/larp-hle/src/modules/dstorage/inflate_fast.rs', 'LARP_INFLATE'),
+            @('Cargo.toml', '[profile.raptor]'),
+            @('crates/larp-hle/src/benchroute.rs', 'LARP_BENCH_ROUTE'),
+            @('crates/larp-loader/src/zeroloops.rs', 'LARP_ZERO_LOOPS')
+          )
+          foreach ($m in $marks) {
+            $file = Join-Path 'source/LarpCity-Profiling-V1' $m[0]
+            if (!(Test-Path $file) -or !(Select-String -LiteralPath $file -SimpleMatch $m[1] -Quiet)) { throw "not patched: $($m[0])" }
+            Write-Host "patched: $($m[0]) has $($m[1])"
           }
       - name: Prepare Rust MSVC (pinned by rust-toolchain.toml)
         shell: pwsh
