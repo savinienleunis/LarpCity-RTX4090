@@ -1,4 +1,4 @@
-name: Experiment - #1485 global barriers (release)
+name: 'Experiment - #1485 global barriers (release)'
 
 on:
   push:
@@ -52,7 +52,7 @@ jobs:
             if (!(Test-Path $file) -or !(Select-String -LiteralPath $file -SimpleMatch $m[1] -Quiet)) { throw "not patched: $($m[0])" }
             Write-Host "patched: $($m[0]) has $($m[1])"
           }
-      - name: Apply the opt-in #1485 backport
+      - name: 'Apply the opt-in #1485 backport'
         shell: pwsh
         run: |
           $patch = 'experiments/barriers-1485/coalesce-globals.patch'
