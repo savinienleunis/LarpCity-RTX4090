@@ -1,0 +1,3 @@
+# Patches must keep their LF line endings: the Windows runners check text out
+# with CRLF, and a CRLF patch no longer matches the LF sources of the archive.
+*.patch -text
