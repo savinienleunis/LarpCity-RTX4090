@@ -1,0 +1,353 @@
+From 7b089110005b0720979a8462ac25901f31a8ba4f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 21:59:23 +0100
+Subject: [PATCH] experiment(placement): opt-in E-core placement of background
+ threads
+
+Two opt-in switches, off by default (`all`), so each can be measured alone:
+
+- LARP_BACKGROUND_CORES=efficient: pipeline workers and the compiled-pipeline
+  writer run on the host's slower cores (E-cores) on a hybrid CPU. A worker a
+  draw waits for (boost_maker / boost_on_pop) or one working while the title is
+  held at its menu is let onto every processor until it sets itself back.
+- LARP_DSTORAGE_CORES=efficient: DirectStorage workers run on the slower cores.
+
+Hypothesis (not measured): with LARP_CORES=fast the title's threads are bound
+to the P-cores, but background threads still run on all processors and can take
+a P-core's second hardware thread from a title thread.
+
+Not compiled here (Windows-only crates; no MSVC toolchain in this sandbox):
+needs `cargo test -p larp-hle placement` and a Windows build in CI.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AMvuze1UG7fwgMnGmWtPph
+---
+ crates/larp-gpu/src/host.rs              |  29 +++++
+ crates/larp-gpu/src/lib.rs               |   4 +-
+ crates/larp-gpu/src/pipeline/blobs.rs    |   2 +
+ crates/larp-gpu/src/pipeline/make.rs     |  20 ++-
+ crates/larp-hle/src/modules/dstorage.rs  |   2 +
+ crates/larp-hle/src/modules/placement.rs | 151 ++++++++++++++++++++++-
+ docs/environment-variables.md            |   2 +
+ 7 files changed, 204 insertions(+), 6 deletions(-)
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 93db205..92eb7e4 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2456,6 +2456,35 @@ pub(crate) fn frame_thread() {
+     }
+ }
+ 
++/// How the layer's background threads are placed (`larp-hle`'s placement,
++/// `LARP_BACKGROUND_CORES`): `place(thread, raised)`, with `thread` a handle
++/// that may set the thread's affinity (the pseudo handle for the caller's
++/// own). Unset: nothing is placed, as before.
++static ON_BACKGROUND_THREAD: OnceLock<fn(*mut std::ffi::c_void, bool)> = OnceLock::new();
++
++/// Sets how the layer's background threads (the pipeline workers, the
++/// compiled-pipeline writer) are placed.
++pub fn on_background_thread(place: fn(*mut std::ffi::c_void, bool)) {
++    let _ = ON_BACKGROUND_THREAD.set(place);
++}
++
++/// Places a background thread of the layer's ([`on_background_thread`]):
++/// on the host's slower cores, or, `raised` (a draw waits for what it
++/// makes, or the title is held at its menu), on every processor of the
++/// process again.
++pub(crate) fn background_thread(thread: *mut std::ffi::c_void, raised: bool) {
++    if let Some(place) = ON_BACKGROUND_THREAD.get() {
++        place(thread, raised);
++    }
++}
++
++/// [`background_thread`] for the calling thread.
++pub(crate) fn background_here(raised: bool) {
++    // SAFETY: the calling thread's pseudo handle, which has every right.
++    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
++    background_thread(me, raised);
++}
++
+ /// Ends the run on a host GPU failure: what failed, the removal reason and
+ /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
+ /// the command, on a D3D12 that has the layer).
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index be3084a..6e03afb 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -142,8 +142,8 @@ pub mod wcdemand;
+ mod writers;
+ 
+ pub use host::{
+-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
+-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
++    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_background_thread,
++    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+ };
+ pub use output_mode::{set_default_present_cap, set_present_size};
+ pub use hostmem::title_wc_heap;
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index a1854c1..d08d4ea 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -863,6 +863,8 @@ fn send(job: Job) -> bool {
+                 use windows::Win32::System::Threading::*;
+                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+             }
++            // Where background threads go (`LARP_BACKGROUND_CORES`).
++            crate::host::background_here(false);
+             for job in jobs {
+                 match job {
+                     Job::Entry { dir, pending, name, blob, replace } => {
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 5a00b4f..96e966e 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -2104,6 +2104,9 @@ fn workers() -> bool {
+             }
+             let spawned = builder.spawn(move || {
+                     register_worker(i);
++                    // Where background threads go (`LARP_BACKGROUND_CORES`);
++                    // a raise lets it onto every processor again.
++                    crate::host::background_here(false);
+                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
+                     // worker past them has its own, which no waiter raises by.
+                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
+@@ -2237,7 +2240,11 @@ fn set_own_thread_priority(normal: bool) -> bool {
+     };
+     let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+     // SAFETY: a plain call on our own thread's pseudo handle.
+-    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
++    let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 };
++    // Raised, on every processor; set back, where background threads go
++    // (`LARP_BACKGROUND_CORES`; nothing unless it is set).
++    crate::host::background_here(normal);
++    set
+ }
+ 
+ /// Keeps worker `i`'s thread handle for [`boost_maker`] (on the worker's own thread).
+@@ -2379,11 +2386,18 @@ fn boost_maker(p: &Pending) {
+     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
+         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
+         // SAFETY: a handle of ours with the right to set the priority, never closed.
+-        handle != 0
++        let raised = handle != 0
+             && unsafe {
+                 use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+                 SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
+-            }
++            };
++        // A draw waits for it: on every processor until it sets itself back
++        // (`set_own_thread_priority`). The handle has the limited set and
++        // query rights `SetThreadAffinityMask` asks for (`register_worker`).
++        if raised {
++            crate::host::background_thread(handle as *mut std::ffi::c_void, true);
++        }
++        raised
+     });
+     if raised {
+         BOOSTS.fetch_add(1, Ordering::Relaxed);
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 7580573..b0711e5 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -663,6 +663,8 @@ fn work(scheduler: &'static Scheduler) {
+             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+         );
+     }
++    // On the slower cores with `LARP_DSTORAGE_CORES=efficient`.
++    super::placement::storage_thread();
+     let mut lanes = scheduler.lock();
+     loop {
+         let Some(mut job) = lanes.start() else {
+diff --git a/crates/larp-hle/src/modules/placement.rs b/crates/larp-hle/src/modules/placement.rs
+index a775d20..2c017d3 100644
+--- a/crates/larp-hle/src/modules/placement.rs
++++ b/crates/larp-hle/src/modules/placement.rs
+@@ -259,10 +259,129 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+     }
+ }
+ 
++/// Where the layer's background threads run: `LARP_BACKGROUND_CORES` for
++/// the pipeline workers and the compiled-pipeline writer,
++/// `LARP_DSTORAGE_CORES` for the storage workers (two switches, so that
++/// each can be measured alone).
++/// - `all`, the default: on every processor of the process, as before;
++/// - `efficient`: on a host with two kinds of core, on the slower kind only,
++///   so that a compile or an inflate does not take a fast core, or the
++///   second hardware thread of one, from the title's threads. A pipeline
++///   worker a draw waits for, or one working while the title is held at
++///   its menu, runs on every processor until it sets itself back. A host
++///   with one kind of core binds nothing.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Background {
++    All,
++    Efficient,
++}
++
++/// A background switch (`name`), as [`larp_core::switch::word`] reads it:
++/// anything else is [`Background::All`].
++fn parse_background(name: &str, value: Option<&std::ffi::OsStr>) -> Background {
++    match larp_core::switch::word_in(name, value, &["all", "efficient"]) {
++        Some("efficient") => Background::Efficient,
++        _ => Background::All,
++    }
++}
++
++/// `LARP_BACKGROUND_CORES`, read once.
++fn background_mode() -> Background {
++    static MODE: OnceLock<Background> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        parse_background("LARP_BACKGROUND_CORES", std::env::var_os("LARP_BACKGROUND_CORES").as_deref())
++    })
++}
++
++/// `LARP_DSTORAGE_CORES`, read once.
++fn storage_mode() -> Background {
++    static MODE: OnceLock<Background> = OnceLock::new();
++    *MODE.get_or_init(|| parse_background("LARP_DSTORAGE_CORES", std::env::var_os("LARP_DSTORAGE_CORES").as_deref()))
++}
++
++/// The processors of the slower cores and of the whole process, as masks
++/// (slower, all), where the host has two kinds of core and the process may
++/// run on both; `None` otherwise (nothing is bound).
++fn background_masks(slower: u64, allowed: u64) -> Option<(u64, u64)> {
++    let slower = slower & allowed;
++    (slower != 0 && slower != allowed).then_some((slower, allowed))
++}
++
++/// [`background_masks`] of this host, worked out once.
++fn host_background_masks() -> Option<(usize, usize)> {
++    static MASKS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
++    *MASKS.get_or_init(|| {
++        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
++        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
++        let (mut allowed, mut system) = (0usize, 0usize);
++        if get(process, &mut allowed, &mut system) == 0 {
++            tracing::warn!("thread placement: the host would not say the process's processors; background threads are not bound");
++            return None;
++        }
++        let Ok(cores) = classed_cores() else {
++            tracing::info!("thread placement: the host does not describe its cores in one group; background threads are not bound");
++            return None;
++        };
++        let fastest = cores.iter().map(|core| core.0).max()?;
++        let slower = cores.iter().filter(|core| core.0 != fastest).fold(0u64, |all, core| all | core.1);
++        match background_masks(slower, allowed as u64) {
++            Some((slower, all)) => {
++                tracing::info!(
++                    slower = listed(slower),
++                    all = listed(all),
++                    "thread placement: background threads run on the host's slower cores; a raised pipeline worker on all"
++                );
++                Some((slower as usize, all as usize))
++            }
++            None => {
++                tracing::info!("thread placement: the host has one kind of core for the process; background threads are not bound");
++                None
++            }
++        }
++    })
++}
++
++/// Background threads bound so far, and binds the host refused.
++static BACKGROUND_BOUND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// Binds `thread` to the slower cores, or, `raised`, to every processor of
++/// the process ([`host_background_masks`]).
++fn place_background(thread: *mut c_void, raised: bool) {
++    let Some((slower, all)) = host_background_masks() else { return };
++    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
++    if set(thread, if raised { all } else { slower }) == 0 {
++        if BACKGROUND_BOUND[1].fetch_add(1, Relaxed) == 0 {
++            tracing::warn!(
++                error = %std::io::Error::last_os_error(),
++                "thread placement: the host refused to bind a background thread; it runs where it ran"
++            );
++        }
++        return;
++    }
++    BACKGROUND_BOUND[0].fetch_add(1, Relaxed);
++}
++
++/// The layer's background threads' placement, given to `larp-gpu`
++/// ([`larp_gpu::on_background_thread`]) with `LARP_BACKGROUND_CORES=efficient`.
++fn background(thread: *mut c_void, raised: bool) {
++    place_background(thread, raised);
++}
++
++/// Called first by each storage worker (`dstorage`): on the slower cores
++/// with `LARP_DSTORAGE_CORES=efficient`, otherwise left as it is.
++pub fn storage_thread() {
++    if storage_mode() == Background::Efficient {
++        place_background(current_thread(), false);
++    }
++}
++
+ /// Reads the mode and, in [`Mode::Fast`], which processors threads are
+ /// bound to, and has the layer's frame threads bound as they start. Called
+ /// once, before any title code runs.
+ pub fn start() {
++    if background_mode() == Background::Efficient {
++        larp_gpu::on_background_thread(background);
++    }
+     if bound_to().is_some() {
+         larp_gpu::on_frame_thread(frame_thread);
+         #[cfg(feature = "diagnostics")]
+@@ -548,9 +667,39 @@ pub(crate) fn module() -> HleModule {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
++    use super::{
++        Background, CONSOLE_PROCESSORS, Mode, background_masks, largest_cache_mask, parse_background,
++        parse_mode,
++    };
+     use std::ffi::OsStr;
+ 
++    #[test]
++    fn background_switch_reads_its_two_words_and_nothing_else() {
++        let read = |v: Option<&str>| parse_background("LARP_BACKGROUND_CORES", v.map(OsStr::new));
++        assert_eq!(read(None), Background::All, "unset");
++        assert_eq!(read(Some("all")), Background::All);
++        assert_eq!(read(Some("efficient")), Background::Efficient);
++        assert_eq!(read(Some(" Efficient\r")), Background::Efficient);
++        for value in ["", "e", "ecores", "1", "fast"] {
++            assert_eq!(read(Some(value)), Background::All, "{value:?}");
++        }
++    }
++
++    #[test]
++    fn background_masks_need_two_kinds_of_core_in_the_process() {
++        // An i9-13900K: P-cores' 16 hardware threads 0-15, E-cores 16-31.
++        let p = 0xFFFFu64;
++        let e = 0xFFFF_0000u64;
++        assert_eq!(background_masks(e, p | e), Some((e, p | e)));
++        // The process started on the E-cores only, or the P-cores only.
++        assert_eq!(background_masks(e, e), None);
++        assert_eq!(background_masks(e, p), None);
++        // One kind of core: nothing slower.
++        assert_eq!(background_masks(0, p), None);
++        // Part of the E-cores allowed.
++        assert_eq!(background_masks(e, p | 0xFF_0000), Some((0xFF_0000, p | 0xFF_0000)));
++    }
++
+     #[test]
+     fn cores_mode_reads_each_word_whatever_its_case() {
+         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 7e69071..8892276 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -138,6 +138,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_LOG` | `<filter>` (e.g. `larp_loader=trace,info`) | unset (`info` in release builds; `info,larp=debug` in diagnostics builds) | Tracing log filter for `play.log`; falls back to `RUST_LOG` when unset. In a release build the filter is capped at info level however it is set. |
+ | `LARP_WAIT_SPIN_US` | Integer microseconds, capped at 200 | `0` (off) | Polls briefly before blocking on title single-object waits with a nonzero timeout. Alertable waits bypass polling. A longer spin uses more CPU and can extend a finite wait. |
+ | `LARP_DSTORAGE_WORKERS` | `<1..64>` (clamped) | logical processors (`available_parallelism()`, 4 if undetermined), capped by installed memory (`4` up to 16 GiB, `6` up to 24 GiB, `12` up to 32 GiB, `16` up to 64 GiB, `24` above, `8` if unknown) | Worker thread count for DirectStorage decompression (unset default shares RAM safely alongside concurrent pipeline compilation and staging buffers; explicit values are not RAM-capped). |
++| `LARP_DSTORAGE_CORES` | `all`, `efficient` | `all` | Experimental. `efficient` binds the DirectStorage workers to the host's slower cores (E-cores) on a CPU with two kinds of core, so that inflating and BCPack unpacking do not share a fast core, or its second hardware thread, with the title's threads. A CPU with one kind of core binds nothing. Measure it alone (load times and streaming as well as FPS). |
++| `LARP_BACKGROUND_CORES` | `all`, `efficient` | `all` | Experimental. `efficient` binds the pipeline workers and the compiled-pipeline writer to the host's slower cores (E-cores) on a CPU with two kinds of core. A pipeline worker a draw waits for, or one working while the title is held at its menu, runs on every processor until it sets itself back. A CPU with one kind of core binds nothing. Measure it alone. |
+ | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` (clamped) | `32` (the title's requested size when unset) | DirectStorage staging buffer size in MiB for fast NVMe drives. |
+ | `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | `1` prints every thread's stack when the title's 30 s watchdog kills the run (write to address 0, `+0x23cf683`), to name what the frame loop was stuck in. |
+ | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
+-- 
+2.43.0
+

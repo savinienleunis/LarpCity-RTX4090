@@ -1,0 +1,41 @@
+From 4bf707ec11b2699cacd6bdeb444b89f18a6ee474 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 22:49:27 +0100
+Subject: [PATCH] experiment(build): a "raptor" profile with fat LTO and one
+ codegen unit
+
+For an A/B of build settings on one machine (an i9-13900KF): fat LTO and
+codegen-units = 1, to be paired with RUSTFLAGS="-C target-cpu=x86-64-v3" in
+the workflow. Not measured: the gain is a hypothesis (a few percent of CPU
+time) to compare against the plain release profile on the same tree and
+route. Fluid Port (heska99999-ai/fluid-port) builds with the same settings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AMvuze1UG7fwgMnGmWtPph
+---
+ Cargo.toml | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index f8f41c6..bc46f36 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -83,3 +83,15 @@ inherits = "release"
+ # folder beside release and diag.
+ [profile.tracy]
+ inherits = "release"
++
++# Experimental: a build for one machine. Whole-program LTO and one codegen
++# unit, so that inlining crosses every crate (`larp-hle` into `larp-gpu`
++# and back) and the hot paths are laid out together. Pair it with
++# `RUSTFLAGS="-C target-cpu=x86-64-v3"` (AVX2, FMA, BMI2: every Intel CPU
++# from Haswell, every AMD from Zen) so that ordinary code is vectorized too;
++# the result does not start on a CPU without AVX2. Build:
++# `cargo build --profile raptor -p larp` (output in `target/<triple>/raptor/`).
++[profile.raptor]
++inherits = "release"
++lto = "fat"
++codegen-units = 1
+-- 
+2.43.0
+

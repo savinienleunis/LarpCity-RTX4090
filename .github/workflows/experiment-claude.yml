@@ -1,0 +1,110 @@
+# Build experimental (Claude, 10-11/12/2026) : la meme archive que Profiling V1,
+# avec les patchs de experiments/claude/patches/ appliques dans l'ordre, en trois
+# variantes a comparer sur le meme trajet :
+#   - release : profil release normal ;
+#   - raptor  : LTO complet, une unite de code, -C target-cpu=x86-64-v3 (AVX2).
+#   - diag    : build de diagnostic du projet (profil diag + feature diagnostics).
+#               PAS pour les FPS : il compte, a chaque frame, ce que coute chaque
+#               objet dessine (rapports "drawstat", copies par origine, constantes
+#               copiees sur la carte...). Une seule partie de 5 minutes suffit.
+# Les patchs 0001 (E-cores), 0002 (libdeflate), 0004 (trajet de benchmark de Luna)
+# et 0005 (boucles clzero de Clancy) ne changent rien tant que leurs variables
+# (LARP_BACKGROUND_CORES, LARP_DSTORAGE_CORES, LARP_INFLATE, LARP_BENCH_ROUTE,
+# LARP_ZERO_LOOPS) ne sont pas mises : le build "release" se comporte donc comme
+# Profiling V1 sans Tracy.
+# Le build de reference (build-profiling.yml) n'est pas touche.
+name: Experiment - Claude patchs (release, raptor, diag)
+
+on:
+  push:
+    branches: ['experiment/claude-patchs']
+    paths:
+      - '.github/workflows/experiment-claude.yml'
+      - 'experiments/claude/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [release, raptor, diag]
+    env:
+      LARP_COMMIT: d0b5a76e3d39-exp
+      LARP_BUILD: exp-${{ matrix.variant }}
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and extract source archive
+        shell: pwsh
+        run: |
+          $archive = 'LarpCity-RTX4090-Profiling-V1.zip'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'EC10DE1250CD17AE9F167131F878B8E2C929A2C80D54E04329DB61328043A263') {
+            throw 'Unexpected source archive SHA256'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath source
+      - name: Apply patches in order
+        shell: pwsh
+        working-directory: source/LarpCity-Profiling-V1
+        run: |
+          $patches = Get-ChildItem ../../experiments/claude/patches/*.patch | Sort-Object Name
+          foreach ($p in $patches) {
+            Write-Host "git apply $($p.Name)"
+            git apply --whitespace=nowarn $p.FullName
+            if ($LASTEXITCODE -ne 0) { throw "patch failed: $($p.Name)" }
+          }
+      - name: Prepare Rust MSVC (pinned by rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run 1.98.1-x86_64-pc-windows-msvc rustc -Vv
+      - name: Unit tests of the patched modules
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          rustup run 1.98.1-x86_64-pc-windows-msvc cargo test --locked -p larp-hle --lib -- placement inflate_fast benchroute
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run 1.98.1-x86_64-pc-windows-msvc cargo test --locked -p larp-loader --lib -- zeroloops console_insn
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile (${{ matrix.variant }})
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          if ('${{ matrix.variant }}' -eq 'raptor') {
+            $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+            $env:CFLAGS_x86_64_pc_windows_msvc = '/arch:AVX2'
+            $env:CXXFLAGS_x86_64_pc_windows_msvc = '/arch:AVX2'
+            rustup run 1.98.1-x86_64-pc-windows-msvc cargo build --locked --profile raptor -p larp
+          } elseif ('${{ matrix.variant }}' -eq 'diag') {
+            rustup run 1.98.1-x86_64-pc-windows-msvc cargo build --locked --profile diag -p larp --features diagnostics
+          } else {
+            rustup run 1.98.1-x86_64-pc-windows-msvc cargo build --locked --release -p larp
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare artifact
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          $out = switch ('${{ matrix.variant }}') { 'raptor' { 'raptor' } 'diag' { 'diag' } default { 'release' } }
+          $exe = "target/x86_64-pc-windows-msvc/$out/larp.exe"
+          if (!(Test-Path $exe)) { throw 'Executable missing' }
+          if (!(Test-Path 'target/shader-replace')) { throw 'Compiled shaders missing' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item $exe dist/larp.exe
+          Copy-Item target/shader-replace dist/shader-replace -Recurse
+          (Get-FileHash dist/larp.exe -Algorithm SHA256).Hash | Set-Content dist/larp.exe.sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LarpCity-Experimental-${{ matrix.variant }}
+          path: source/LarpCity-Profiling-V1/dist/
+          if-no-files-found: error
+          retention-days: 7
