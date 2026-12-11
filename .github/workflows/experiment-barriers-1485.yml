@@ -1,0 +1,102 @@
+name: Experiment - #1485 global barriers (release)
+
+on:
+  push:
+    branches: ['experiment/barriers-1485']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      LARP_COMMIT: d0b5a76e3d39-1485
+      LARP_BUILD: exp-1485-release
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and extract source archive
+        shell: pwsh
+        run: |
+          $archive = 'LarpCity-RTX4090-Profiling-V1.zip'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'EC10DE1250CD17AE9F167131F878B8E2C929A2C80D54E04329DB61328043A263') {
+            throw 'Unexpected source archive SHA256'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath source
+      - name: Apply the Claude release baseline
+        shell: pwsh
+        run: |
+          # From the repository's root, with --directory: run inside a subfolder of a
+          # repository, git apply silently skips every path outside that subfolder.
+          $patches = Get-ChildItem experiments/claude/patches/*.patch | Sort-Object Name
+          foreach ($p in $patches) {
+            Write-Host "git apply $($p.Name)"
+            git apply --verbose --whitespace=nowarn --directory=source/LarpCity-Profiling-V1 $p.FullName
+            if ($LASTEXITCODE -ne 0) { throw "patch failed: $($p.Name)" }
+          }
+          # Each patch's mark must be in the tree, or the build would be the unpatched one.
+          $marks = @(
+            @('crates/larp-hle/src/modules/placement.rs', 'LARP_BACKGROUND_CORES'),
+            @('crates/larp-hle/src/modules/dstorage/inflate_fast.rs', 'LARP_INFLATE'),
+            @('Cargo.toml', '[profile.raptor]'),
+            @('crates/larp-hle/src/benchroute.rs', 'LARP_BENCH_ROUTE'),
+            @('crates/larp-loader/src/zeroloops.rs', 'LARP_ZERO_LOOPS')
+          )
+          foreach ($m in $marks) {
+            $file = Join-Path 'source/LarpCity-Profiling-V1' $m[0]
+            if (!(Test-Path $file) -or !(Select-String -LiteralPath $file -SimpleMatch $m[1] -Quiet)) { throw "not patched: $($m[0])" }
+            Write-Host "patched: $($m[0]) has $($m[1])"
+          }
+      - name: Apply the opt-in #1485 backport
+        shell: pwsh
+        run: |
+          $patch = 'experiments/barriers-1485/coalesce-globals.patch'
+          $source = 'source/LarpCity-Profiling-V1'
+          git apply --check --verbose --whitespace=error --directory=$source $patch
+          if ($LASTEXITCODE -ne 0) { throw 'The #1485 backport does not apply to the release baseline' }
+          git apply --verbose --whitespace=error --directory=$source $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to apply #1485' }
+          $barriers = Join-Path $source 'crates/larp-gpu/src/barriers.rs'
+          if (!(Select-String -LiteralPath $barriers -SimpleMatch 'LARP_COALESCE_GLOBAL_BARRIERS' -Quiet)) {
+            throw 'The #1485 opt-in is missing from the source to compile'
+          }
+      - name: Prepare Rust MSVC (pinned by rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run 1.98.1-x86_64-pc-windows-msvc rustc -Vv
+      - name: Test global barrier coalescing
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          rustup run 1.98.1-x86_64-pc-windows-msvc cargo test --locked -p larp-gpu --lib coalesce_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile the release A/B executable
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          rustup run 1.98.1-x86_64-pc-windows-msvc cargo build --locked --release -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare artifact
+        working-directory: source/LarpCity-Profiling-V1
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/larp.exe"
+          if (!(Test-Path $exe)) { throw 'Executable missing' }
+          if (!(Test-Path 'target/shader-replace')) { throw 'Compiled shaders missing' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item $exe dist/larp.exe
+          Copy-Item target/shader-replace dist/shader-replace -Recurse
+          (Get-FileHash dist/larp.exe -Algorithm SHA256).Hash | Set-Content dist/larp.exe.sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LarpCity-Experimental-1485-release
+          path: source/LarpCity-Profiling-V1/dist/
+          if-no-files-found: error
+          retention-days: 7
